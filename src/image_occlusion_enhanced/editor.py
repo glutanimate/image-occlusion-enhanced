@@ -40,6 +40,7 @@ from anki.hooks import addHook, remHook
 from aqt import deckchooser, mw, tagedit, webview
 from aqt.qt import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -47,6 +48,7 @@ from aqt.qt import (
     QIcon,
     QKeySequence,
     QLabel,
+    QLineEdit,
     QMovie,
     QPlainTextEdit,
     QPushButton,
@@ -117,6 +119,64 @@ class ImgOccWebView(webview.AnkiWebView):
 
     def onEsc(self):
         self.escape_pressed.emit()
+
+
+class ApiConfigDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("LLM Tags Configuration")
+        self.setMinimumWidth(400)
+        
+        layout = QVBoxLayout(self)
+        
+        layout.addWidget(QLabel("Select Provider:"))
+        self.provider_cb = QComboBox()
+        self.provider_cb.addItem("OpenAI (gpt-4o-mini)", "https://api.openai.com/v1")
+        self.provider_cb.addItem("Maritaca AI (sabiazinho-4)", "https://chat.maritaca.ai/api")
+        self.provider_cb.addItem("Custom", "")
+        layout.addWidget(self.provider_cb)
+        
+        layout.addWidget(QLabel("API Base URL:"))
+        self.url_edit = QLineEdit("https://api.openai.com/v1")
+        layout.addWidget(self.url_edit)
+        
+        self.provider_cb.currentIndexChanged.connect(self._on_provider_changed)
+        
+        layout.addWidget(QLabel("API Key:"))
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self.key_edit)
+        
+        btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btn_box.accepted.connect(self.accept)
+        btn_box.rejected.connect(self.reject)
+        layout.addWidget(btn_box)
+        
+    def _on_provider_changed(self):
+        url = self.provider_cb.currentData()
+        if url:
+            self.url_edit.setText(url)
+            
+    def set_config(self, api_conf):
+        if not api_conf:
+            return
+            
+        url = api_conf.get("api_base_url", "")
+        key = api_conf.get("api_key", "")
+        
+        self.url_edit.setText(url)
+        self.key_edit.setText(key)
+        
+        for i in range(self.provider_cb.count()):
+            if self.provider_cb.itemData(i) == url:
+                self.provider_cb.setCurrentIndex(i)
+                break
+            
+    def get_config(self):
+        return {
+            "api_base_url": self.url_edit.text().strip(),
+            "api_key": self.key_edit.text().strip()
+        }
 
 
 class ImgOccEdit(QDialog):
@@ -228,6 +288,17 @@ class ImgOccEdit(QDialog):
         image_btn.setIconSize(QSize(16, 16))
         image_btn.setAutoDefault(False)
 
+        self.auto_detect_btn = QPushButton(_("Auto Detect (EasyOCR)"))
+        self.auto_detect_btn.clicked.connect(self.runAutoDetect)
+        self.auto_detect_btn.setAutoDefault(False)
+
+        self.with_tags_checkbox = QCheckBox(_("with tags"))
+        self.with_tags_checkbox.setChecked(False)
+        self.with_tags_checkbox.setToolTip(
+            _("When checked, the words detected by EasyOCR will be added as Anki tags")
+        )
+        self.with_tags_checkbox.toggled.connect(self._on_tags_checkbox_toggled)
+
         self.occl_tp_select = QComboBox()
         self.occl_tp_select.addItem(_("Don't Change"), "Don't Change")
         self.occl_tp_select.addItem(_("Hide All, Guess One"), "Hide All, Guess One")
@@ -281,6 +352,7 @@ class ImgOccEdit(QDialog):
 
         for btn in [
             image_btn,
+            self.auto_detect_btn,
             self.edit_btn,
             self.new_btn,
             self.ao_btn,
@@ -307,7 +379,9 @@ class ImgOccEdit(QDialog):
         bottom_hbox = QHBoxLayout()
         bottom_hbox.setContentsMargins(10, 0, 10, 10)
         bottom_hbox.addWidget(image_btn)
-        bottom_hbox.insertStretch(1, stretch=1)
+        bottom_hbox.addWidget(self.auto_detect_btn)
+        bottom_hbox.addWidget(self.with_tags_checkbox)
+        bottom_hbox.insertStretch(3, stretch=1)
         bottom_hbox.addWidget(self.bottom_label)
         bottom_hbox.addWidget(self.occl_tp_select)
         bottom_hbox.addWidget(button_box)
@@ -382,6 +456,199 @@ class ImgOccEdit(QDialog):
     # Various actions that act on / interact with the ImgOccEdit UI:
 
     # Note actions
+    
+    def _on_tags_checkbox_toggled(self, checked):
+        if not checked:
+            return
+            
+        api_conf = mw.pm.profile.get("imgocc_llm_api")
+        
+        # Auto-migrate broken Maritalk URL
+        if api_conf and api_conf.get("api_base_url") == "https://chat.maritalk.com.br/v1":
+            api_conf["api_base_url"] = "https://chat.maritaca.ai/api"
+            mw.pm.profile["imgocc_llm_api"] = api_conf
+            
+        dialog = ApiConfigDialog(self)
+        if api_conf:
+            dialog.set_config(api_conf)
+            
+        if dialog.exec():
+            api_conf = dialog.get_config()
+            if not api_conf["api_key"]:
+                from aqt.utils import showInfo
+                showInfo("API Key is required to use the tag generation feature.")
+                self.with_tags_checkbox.setChecked(False)
+                return
+            mw.pm.profile["imgocc_llm_api"] = api_conf
+            
+            # Immediately start tag generation if we have an image loaded
+            if self.imgoccadd.image_path:
+                self._generate_tags_from_llm(api_conf)
+        else:
+            self.with_tags_checkbox.setChecked(False)
+            
+    def _generate_tags_from_llm(self, api_conf):
+        from . import llm_tags
+        from aqt.utils import tooltip
+        
+        image_path = self.imgoccadd.image_path
+        tooltip(_("Generating tags with AI... Please wait."))
+        self.with_tags_checkbox.setEnabled(False)
+        
+        def background_task():
+            return llm_tags.get_tags_from_image(
+                image_path,
+                api_conf["api_key"],
+                api_conf["api_base_url"]
+            )
+            
+        def on_done(future):
+            self.with_tags_checkbox.setEnabled(True)
+            try:
+                clean_tags = future.result()
+                if clean_tags:
+                    current_tags = self.tags_edit.text().strip()
+                    existing = set(current_tags.split()) if current_tags else set()
+                    for t in clean_tags:
+                        existing.add(t)
+                    self.tags_edit.setText(" ".join(sorted(existing)))
+                    tooltip(f"✓ {len(clean_tags)} tags generated!")
+                else:
+                    tooltip(_("AI returned no tags."))
+            except Exception as e:
+                from aqt.utils import showInfo
+                import traceback
+                traceback.print_exc()
+                showInfo(f"Tag generation failed: {str(e)}")
+                
+        mw.taskman.run_in_background(background_task, on_done)
+
+    def runAutoDetect(self):
+        if not self.imgoccadd.image_path:
+            return
+            
+        from . import auto_occlusion
+        from . import llm_tags
+        import json
+        import concurrent.futures
+        from aqt.utils import tooltip, showInfo
+        
+        use_tags = self.with_tags_checkbox.isChecked()
+        api_conf = None
+        if use_tags:
+            api_conf = mw.pm.profile.get("imgocc_llm_api")
+            
+            # Auto-migrate broken Maritalk URL
+            if api_conf and api_conf.get("api_base_url") == "https://chat.maritalk.com.br/v1":
+                api_conf["api_base_url"] = "https://chat.maritaca.ai/api"
+                mw.pm.profile["imgocc_llm_api"] = api_conf
+                
+            if not api_conf or not api_conf.get("api_key"):
+                use_tags = False
+        
+        self.auto_detect_btn.setEnabled(False)
+        self.auto_detect_btn.setText(_("Detecting..."))
+        tooltip(_("Analyzing image... Please wait."))
+        
+        # We need to run the worker in background
+        image_path = self.imgoccadd.image_path
+        
+        def background_task():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                future_ocr = executor.submit(auto_occlusion.perform_ocr, image_path)
+                
+                future_tags = None
+                if use_tags and api_conf:
+                    future_tags = executor.submit(llm_tags.get_tags_from_image, image_path, api_conf["api_key"], api_conf["api_base_url"])
+                
+                # Wait for OCR to finish
+                regions = future_ocr.result()
+                
+                # Wait for Tags to finish
+                detected_texts = []
+                if future_tags:
+                    try:
+                        detected_texts = future_tags.result()
+                    except Exception as e:
+                        print(f"LLM Tag generation failed: {e}")
+                        
+                return {"regions": regions, "texts": detected_texts}
+            
+        def on_done(future):
+            self.auto_detect_btn.setEnabled(True)
+            self.auto_detect_btn.setText(_("Auto Detect (EasyOCR)"))
+            
+            try:
+                result = future.result()
+                if not result or not result.get("regions"):
+                    tooltip(_("No text regions detected."))
+                    return
+
+                regions = result["regions"]
+                detected_texts = result.get("texts", [])
+                    
+                tooltip(f"✓ Detected {len(regions)} regions!")
+                
+                # Get the current fill and stroke colors used by IOE
+                ofill = self.imgoccadd.sconf["ofill"]
+                scol = self.imgoccadd.sconf["scol"]
+                swidth = self.imgoccadd.sconf["swidth"]
+                
+                # Prepend '#' if needed (IOE stores colors without '#')
+                if not ofill.startswith("#"):
+                    ofill = f"#{ofill}"
+                if not scol.startswith("#"):
+                    scol = f"#{scol}"
+                
+                # We need to generate JS to add these rectangles.
+                js_commands = []
+                for idx, region in enumerate(regions):
+                    rect_json = {
+                        "element": "rect",
+                        "attr": {
+                            "x": region["left"],
+                            "y": region["top"],
+                            "width": region["width"],
+                            "height": region["height"],
+                            "fill": ofill,
+                            "stroke": scol,
+                            "stroke-width": swidth,
+                            "class": "qshape"
+                        }
+                    }
+                    json_str = json.dumps(rect_json)
+                    js_commands.append(f"svgCanvas.addSvgElementFromJson({json_str});")
+                    
+                full_js = "svgCanvas.clearSelection();\n" + "\n".join(js_commands)
+                self.svg_edit.eval(full_js)
+                
+                # If 'with tags' is checked, add detected words as Anki tags
+                if use_tags and detected_texts:
+                    import re
+                    # Clean each word: lowercase, remove special chars, replace spaces with _
+                    clean_tags = []
+                    for text in detected_texts:
+                        # Replace spaces/hyphens with underscore, keep alphanumerics
+                        tag = re.sub(r'[^\w\s-]', '', text)  # remove special chars
+                        tag = re.sub(r'[\s-]+', '_', tag.strip())  # spaces/hyphens -> _
+                        tag = tag.lower()
+                        if tag:
+                            clean_tags.append(tag)
+                    
+                    if clean_tags:
+                        # Get current tags text and append new ones
+                        current_tags = self.tags_edit.text().strip()
+                        existing = set(current_tags.split()) if current_tags else set()
+                        for t in clean_tags:
+                            existing.add(t)
+                        self.tags_edit.setText(" ".join(sorted(existing)))
+                
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                showInfo(f"Auto-detection failed: {str(e)}")
+                
+        mw.taskman.run_in_background(background_task, on_done)
 
     def changeImage(self):
         self.imgoccadd.onChangeImage()
